@@ -264,15 +264,39 @@ class RequestHandler {
   }
 
   executeChannelUnreadCommand (ws, json) {
-    const channel = String(json.channel)
-    const last = parseInt(json.last) || 0
-    const channelDB = new MessageDB(channel)
-    json.unread = channelDB.getUnreadMessageCount(last)
+    const { channel: requestedChannel = null, requestId, ...requestPayload } = json
+    let channel = ''
+    let summary
+    try {
+      channel = String(requestedChannel ?? '')
+      if (channel.trim()) {
+        const channelDB = new MessageDB(channel)
+        try {
+          summary = channelDB.getUnreadMessageSummary(json.last)
+        } finally {
+          channelDB.close()
+        }
+      }
+    } catch (error) {
+      summary = undefined
+      utils.warn('處理頻道未讀命令失敗', error)
+    }
+    const success = summary?.ok === true
+    const unread = success ? summary.unread : 0
+    const payload = { ...requestPayload, channel: requestedChannel, unread }
+    if (success) {
+      payload.latestId = summary.latestId
+    } else {
+      delete payload.latestId
+    }
+    if (requestId !== null && requestId !== undefined) {
+      payload.requestId = requestId
+    }
     utils.sendAck(ws, {
       command: 'unread',
-      payload: json,
-      success: true,
-      message: `${channel} 共 ${json.unread} 筆未讀訊息`
+      payload,
+      success,
+      message: `${channel} 共 ${unread} 筆未讀訊息`
     }, -5)
     return true
   }
@@ -820,14 +844,21 @@ class RequestHandler {
   }
 
   executeQueryLatestMessageCommand (ws, json) {
-    const channel = String(json.channel)
-    const count = parseInt(json.count) || 30
-    const channelDB = new MessageDB(channel)
-    const messages = channelDB.getLatestMessagesByCount(count)
-    if (messages && messages.length > 0) {
-      messages.forEach((message, idx, arr) => {
+    try {
+      const channel = String(json.channel ?? '')
+      if (!channel.trim()) return true
+
+      const count = parseInt(json.count, 10) || 30
+      const channelDB = new MessageDB(channel)
+      let messages
+      try {
+        messages = channelDB.getLatestMessagesByCount(count)
+      } finally {
+        channelDB.close()
+      }
+      for (const message of messages) {
         if (channel.startsWith('announcement')) {
-          ws.send(utils.packMessage(message, { channel, id: message.id, attachments: utils.listAttachments(channel, message.id) }))
+          ws.send(utils.packMessage(message, { channel, id: message.id, history: true, attachments: utils.listAttachments(channel, message.id) }))
         } else {
           ws.send(utils.packMessage(message.content, {
             id: message.id,
@@ -836,12 +867,15 @@ class RequestHandler {
             time: message.create_datetime.split(' ')[1],
             from: message.ip,
             channel,
+            history: true,
             flag: message.flag,
             remove: message.title,
             attachments: utils.listAttachments(channel, message.id)
           }))
         }
-      })
+      }
+    } catch (error) {
+      utils.warn('處理頻道最新訊息命令失敗', error)
     }
     return true
   }

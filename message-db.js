@@ -25,7 +25,10 @@ class MessageDB {
   }
 
   close () {
-    this.db.close()
+    if (this.db) {
+      this.db.close()
+      this.db = null
+    }
     this.watcher && this.watcher.close()
   }
 
@@ -41,10 +44,11 @@ class MessageDB {
     }
   }
 
-  async createMessageTable () {
+  createMessageTable () {
     if (!fs.existsSync(this.filepath)) {
       const db = new Database(this.filepath, { verbose: isDev ? console.log : null })
-      db.prepare(`
+      try {
+        db.prepare(`
         CREATE TABLE IF NOT EXISTS "message" (
           "id" INTEGER,
           "title" TEXT,
@@ -57,9 +61,10 @@ class MessageDB {
           "flag" INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY("id" AUTOINCREMENT)
         )
-      `).run()
-      await utils.sleep(400)
-      db.close()
+        `).run()
+      } finally {
+        db.close()
+      }
     }
   }
 
@@ -284,7 +289,7 @@ class MessageDB {
   }
 
   getLatestMessagesByCount (count) {
-    return this.db.prepare('SELECT * FROM (SELECT * FROM message WHERE sender <> \'system\' ORDER BY id DESC LIMIT ?) ORDER BY id ASC').all(parseInt(count) || 10)
+    return this.db.prepare('SELECT * FROM (SELECT * FROM message WHERE sender <> \'system\' ORDER BY id DESC LIMIT ?) ORDER BY id ASC').all(parseInt(count, 10) || 10)
   }
 
   getMessagesByDate (date) {
@@ -306,7 +311,28 @@ class MessageDB {
   }
 
   getUnreadMessageCount (lastReadId) {
-    return this.db.prepare('SELECT COUNT(*) FROM message WHERE sender <> \'system\' AND id > ? ORDER BY id DESC').pluck().get(lastReadId || 0)
+    return this.getUnreadMessageSummary(lastReadId).unread
+  }
+
+  getUnreadMessageSummary (lastReadId) {
+    const parsed = typeof lastReadId === 'string' && /^\+?\d+$/.test(lastReadId.trim())
+      ? Number(lastReadId)
+      : lastReadId
+    const last = Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0
+    try {
+      const summary = this.db.prepare(`
+        SELECT COUNT(CASE WHEN id > ? THEN 1 END) AS unread,
+               COALESCE(MAX(id), 0) AS latestId
+        FROM message
+        WHERE sender <> 'system'
+      `).get(last)
+      if (Number.isInteger(summary?.unread) && Number.isInteger(summary?.latestId)) {
+        return { unread: summary.unread, latestId: summary.latestId, ok: true }
+      }
+    } catch (error) {
+      utils.warn('查詢頻道未讀摘要失敗', error)
+    }
+    return { unread: 0, latestId: 0, ok: false }
   }
 
   remove (cb) {
